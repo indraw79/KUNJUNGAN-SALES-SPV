@@ -564,6 +564,16 @@ function uploadPaymentPhoto(visitId, dataUrl){
 }
 var JENIS_BBM_OPTIONS = ['Pertalite', 'Pertamax', 'Pertamax Turbo', 'Solar', 'Dexlite', 'Lainnya'];
 var FUEL_PHOTO_TIPS = '<div class="xs muted" style="background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:8px 10px;margin-bottom:12px;line-height:1.5;">📸 Tips foto struk: taruh struk di alas rata &amp; terang, potret tegak lurus dari atas, penuhi layar dengan struk, hindari bayangan &amp; pantulan cahaya.</div>';
+// Pesan error baca struk yang ramah untuk sales (error teknis aslinya tetap dikirim ke
+// reportClientError). Kalau masalahnya di server/AI (saldo API habis, kunci API, server sibuk),
+// foto ulang tidak akan membantu -- jadi langsung arahkan ke isi manual.
+function friendlyFuelError(e){
+  var m = String((e && e.message) || '').toLowerCase();
+  if(/waktu tunggu|failed to fetch|network|load failed|networkerror/.test(m)){
+    return 'Sinyal lemah, struk belum terbaca otomatis. Coba foto ulang, atau lihat angka di foto lalu isi manual di bawah.';
+  }
+  return 'Baca otomatis sedang tidak tersedia. Silakan lihat angka di foto, lalu isi jenis BBM, liter & nominal secara manual di bawah.';
+}
 function parseFuelReceipt(dataUrl){
   function attempt(ms){
     return withTimeout(fetch('/api/parse-fuel-receipt', {
@@ -1198,7 +1208,7 @@ function fuelClaimFormModal(){
   } else if(photo.status==='error'){
     // Preview besar (bukan thumbnail 56px) supaya sales bisa baca sendiri angkanya dari foto
     // saat mengisi manual. Tidak pakai <a> zoom: navigasi ke data: URL diblokir sebagian browser.
-    photoSection = '<div class="xs" style="color:var(--danger);margin-bottom:8px;">⚠ '+esc(photo.error)+' — foto ulang, atau baca angkanya dari foto lalu isi manual di bawah.</div>' +
+    photoSection = '<div class="xs" style="color:var(--danger);margin-bottom:8px;">⚠ '+esc(photo.error)+'</div>' +
       (photo.dataUrl ? '<img src="'+photo.dataUrl+'" style="display:block;width:100%;max-width:240px;height:auto;border-radius:10px;border:1px solid var(--border);margin-bottom:8px;">' : '') +
       '<button class="btn btn-outline btn-sm" data-action="removeFuelPhoto" style="margin-bottom:12px;">Foto ulang</button>' +
       FUEL_PHOTO_TIPS;
@@ -1962,12 +1972,12 @@ var Actions = {
         });
       }).catch(function(e){
         reportClientError('selectFuelPhoto:parse', e);
-        setState({fuelPhoto:{status:'error', dataUrl:dataUrl, error:(e&&e.message)||'Gagal membaca struk otomatis, isi manual di bawah.'}, fuelAiResult:{ok:false}});
+        setState({fuelPhoto:{status:'error', dataUrl:dataUrl, error:friendlyFuelError(e)}, fuelAiResult:{ok:false}});
       });
     }).catch(function(e){
       console.error('gagal memproses foto struk', e);
       reportClientError('selectFuelPhoto', e);
-      setState({fuelPhoto:{status:'error', error:(e&&e.message)||'Gagal memproses foto'}, fuelAiResult:{ok:false}});
+      setState({fuelPhoto:{status:'error', error:'Foto gagal diproses. Silakan foto ulang struknya.'}, fuelAiResult:{ok:false}});
     });
   },
   submitFuelClaim: function(){
