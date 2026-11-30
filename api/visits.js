@@ -18,7 +18,7 @@ async function hgetallChunked(r, key) {
   var cursor = '0';
   var guard = 0;
   do {
-    var res = await r.hscan(key, cursor, { count: 300 });
+    var res = await r.hscan(key, cursor, { count: 1000 });
     cursor = String(res[0]);
     var arr = res[1] || [];
     for (var i = 0; i + 1 < arr.length; i += 2) out[arr[i]] = arr[i + 1];
