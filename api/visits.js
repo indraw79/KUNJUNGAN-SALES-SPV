@@ -1,38 +1,16 @@
 import { Redis } from '@upstash/redis';
+import {
+  HASH_KEY, CHANGES_KEY, parseVal, hgetallChunked, archiveMonths, cutoffMonth, getArchiveMonth,
+  upsertIfArchived, renameStoreInArchive, clearArchive, ARCHIVE_STATS_KEY,
+} from '../lib/visit-archive.js';
 
 const redis = Redis.fromEnv();
-const HASH_KEY = 'sft-visits-hash-v1';
 const LEGACY_KEY = 'sft-visits-v1'; // old single-array storage, kept only for one-time migration
 const MIGRATION_FLAG_KEY = 'sft-visits-migrated-v1';
 // Catatan perubahan (sorted set: skor = waktu simpan ms, member = id kunjungan) supaya aplikasi bisa
 // menarik HANYA kunjungan yang baru/berubah (GET ?since=...) alih-alih seluruh hash tiap polling --
 // seluruh hash sudah beberapa MB dan sempat menghabiskan kuota Upstash. Disimpan 2 hari saja.
-const CHANGES_KEY = 'sft-visits-changes-v1';
 const CHANGES_KEEP_MS = 2 * 24 * 60 * 60 * 1000;
-
-// Ambil seluruh hash bertahap (HSCAN per potongan) alih-alih HGETALL sekali jalan: Upstash menolak
-// satu respons > 10 MB ("ERR max request size exceeded") -- data kunjungan Malang melewati batas itu
-// pada 2026-11-30 dan /api/visits langsung error 500 untuk semua sales.
-async function hgetallChunked(r, key) {
-  var out = {};
-  var cursor = '0';
-  var guard = 0;
-  do {
-    var res = await r.hscan(key, cursor, { count: 1000 });
-    cursor = String(res[0]);
-    var arr = res[1] || [];
-    for (var i = 0; i + 1 < arr.length; i += 2) out[arr[i]] = arr[i + 1];
-  } while (cursor !== '0' && ++guard < 100000);
-  return out;
-}
-
-function parseVal(v) {
-  if (v == null) return null;
-  if (typeof v === 'string') {
-    try { return JSON.parse(v); } catch (e) { return null; }
-  }
-  return v; // already an object (some client versions auto-parse)
-}
 
 // Notifikasi WA saat kunjungan baru selesai checkout DENGAN order/pembayaran (bukan setiap
 // checkout). Token & nomor tujuan dari Vercel Environment Variables, bukan hardcode/Redis --
@@ -102,6 +80,22 @@ export default async function handler(req, res) {
   try {
     if (req.method === 'GET') {
       const serverTime = Date.now();
+      const q = req.query || {};
+      // Arsip: daftar bulan yang diarsip + ringkasan per toko (kecil), atau isi satu bulan arsip.
+      if (q.archiveIndex) {
+        const months = await archiveMonths(redis);
+        const rawStats = await hgetallChunked(redis, ARCHIVE_STATS_KEY);
+        const stats = {};
+        Object.keys(rawStats).forEach(function (k) { const v = parseVal(rawStats[k]); if (v) stats[k] = v; });
+        res.status(200).json({ months: months, cutoff: cutoffMonth(serverTime), stats: stats, serverTime: serverTime });
+        return;
+      }
+      if (q.archive) {
+        if (!/^d{4}-d{2}$/.test(String(q.archive))) { res.status(400).json({ error: 'format bulan YYYY-MM' }); return; }
+        const visits = await getArchiveMonth(redis, String(q.archive));
+        res.status(200).json({ month: String(q.archive), visits: visits, serverTime: serverTime });
+        return;
+      }
       const since = Number(req.query && req.query.since);
       if (since > 0 && serverTime - since < CHANGES_KEEP_MS) {
         const ids = await redis.zrange(CHANGES_KEY, since, '+inf', { byScore: true });
@@ -125,6 +119,12 @@ export default async function handler(req, res) {
 
     if (req.method === 'POST') {
       const body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
+      if (body && body.action === 'renameStore') {
+        if (!body.from || !body.to) { res.status(400).json({ error: 'from & to wajib diisi' }); return; }
+        const movedArchived = await renameStoreInArchive(redis, String(body.from), String(body.to));
+        res.status(200).json({ ok: true, movedArchived: movedArchived });
+        return;
+      }
       const visit = body && body.visit;
       if (!visit || !visit.id) {
         res.status(400).json({ error: 'visit dengan id wajib diisi' });
@@ -132,6 +132,11 @@ export default async function handler(req, res) {
       }
       const oldVisit = parseVal(await redis.hget(HASH_KEY, visit.id));
 
+      // Kunjungan lama yang sudah diarsip (mis. diedit Owner) disimpan ke arsipnya, bukan ke hash utama.
+      if (await upsertIfArchived(redis, visit)) {
+        res.status(200).json({ ok: true, archived: true });
+        return;
+      }
       const field = {};
       field[visit.id] = JSON.stringify(visit);
       await redis.hset(HASH_KEY, field);
@@ -157,6 +162,7 @@ export default async function handler(req, res) {
     if (req.method === 'DELETE') {
       await redis.del(HASH_KEY);
       await redis.del(CHANGES_KEY);
+      await clearArchive(redis);
       await redis.set(MIGRATION_FLAG_KEY, '1');
       res.status(200).json({ ok: true });
       return;

@@ -121,6 +121,108 @@ function upsertVisit(visit){
     return res.json();
   })).catch(function(e){ console.error('gagal simpan visit', e); throw e; });
 }
+/* ---- Arsip kunjungan lama ----
+   Server hanya mengirim kunjungan BULAN INI + BULAN LALU lewat /api/visits; bulan-bulan sebelumnya
+   dipindah tiap malam ke arsip per bulan (lihat lib/visit-archive.js). Saat laporan meminta periode
+   lama (filter "Semua"/"Custom", rekap promo lama), arsip bulan yang dibutuhkan diambil di sini
+   satu per satu lalu digabung -- hanya sekali per bulan per sesi, disimpan di memori. */
+var ARCH = {index:null, indexLoading:false, indexFailed:false, months:{}, loading:{}, failed:{}};
+var ARCH_BULAN = ['Jan','Feb','Mar','Apr','Mei','Jun','Jul','Agu','Sep','Okt','Nov','Des'];
+function archMonthLabel(m){ return ARCH_BULAN[Number(m.slice(5,7))-1]+' '+m.slice(0,4); }
+function archReset(){ ARCH = {index:null, indexLoading:false, indexFailed:false, months:{}, loading:{}, failed:{}}; }
+function archFetchIndex(){
+  if(ARCH.index || ARCH.indexLoading || ARCH.indexFailed) return;
+  ARCH.indexLoading = true;
+  withTimeout(fetch('/api/visits?archiveIndex=1&_='+Date.now(), {cache:'no-store'}).then(function(res){
+    if(!res.ok) throw new Error('Gagal memuat daftar arsip (status '+res.status+')');
+    return res.json();
+  })).then(function(d){
+    ARCH.index = {months:d.months||[], cutoff:d.cutoff||'', stats:d.stats||{}};
+    ARCH.indexLoading = false;
+    render();
+  }).catch(function(e){
+    ARCH.indexLoading = false; ARCH.indexFailed = true;
+    reportClientError('archFetchIndex', e);
+    render();
+  });
+}
+function archFetchMonth(m){
+  if(ARCH.months[m] || ARCH.loading[m] || ARCH.failed[m]) return;
+  ARCH.loading[m] = true;
+  withTimeout(fetch('/api/visits?archive='+m+'&_='+Date.now(), {cache:'no-store'}).then(function(res){
+    if(!res.ok) throw new Error('Gagal memuat arsip '+m+' (status '+res.status+')');
+    return res.json();
+  }), 45000).then(function(d){
+    ARCH.months[m] = d.visits || [];
+    delete ARCH.loading[m];
+    render();
+  }).catch(function(e){
+    delete ARCH.loading[m]; ARCH.failed[m] = true;
+    reportClientError('archFetchMonth', e, {month:m});
+    render();
+  });
+}
+// Bulan arsip yang dibutuhkan suatu filter. null = daftar arsip belum diketahui (sedang dimuat).
+function archNeededMonths(filter, s, e){
+  if(filter!=='all' && filter!=='custom') return [];
+  if(!ARCH.index){ archFetchIndex(); return ARCH.indexFailed ? [] : null; }
+  var ms = ARCH.index.months;
+  if(filter==='all' || !s || !e) return ms.slice();
+  var a = String(s).slice(0,7), b = String(e).slice(0,7);
+  return ms.filter(function(m){ return m>=a && m<=b; });
+}
+// Kunjungan aktif (S.visits) + arsip bulan yang dibutuhkan filter. Bulan yang belum termuat
+// langsung diambil di latar belakang (layar dirender ulang otomatis saat selesai).
+function visitsForRange(filter, s, e){
+  var need = archNeededMonths(filter, s, e);
+  var out = S.visits.slice();
+  var r = {visits:out, pending:[], failed:[]};
+  if(ARCH.indexFailed && (filter==='all' || filter==='custom')) r.failed.push('daftar arsip');
+  if(need===null){ r.pending.push('daftar arsip'); return r; }
+  var seen = {};
+  S.visits.forEach(function(v){ if(v && v.id) seen[v.id] = true; });
+  need.forEach(function(m){
+    if(ARCH.months[m]){ ARCH.months[m].forEach(function(v){ if(v && !seen[v.id]) out.push(v); }); }
+    else if(ARCH.failed[m]) r.failed.push(archMonthLabel(m));
+    else { r.pending.push(archMonthLabel(m)); archFetchMonth(m); }
+  });
+  return r;
+}
+function archNoticeHTML(r){
+  var html = '';
+  if(r.pending.length) html += '<div class="card xs" style="padding:10px 12px;margin:8px 0;background:#FFF6EC;border:1px dashed var(--accent-dark);">⏳ Memuat arsip kunjungan lama ('+esc(r.pending.join(', '))+')… angka di bawah belum termasuk periode itu.</div>';
+  if(r.failed.length) html += '<div class="card xs" style="padding:10px 12px;margin:8px 0;background:#FDECEA;border:1px solid #C1502E;">⚠ Gagal memuat arsip ('+esc(r.failed.join(', '))+'). Angka di bawah belum lengkap. <button class="btn btn-outline btn-sm" data-action="retryArchive" style="margin-left:6px;">Coba lagi</button></div>';
+  return html;
+}
+function archFindVisit(pred){
+  var ms = Object.keys(ARCH.months);
+  for(var i=0;i<ms.length;i++){ var hit = ARCH.months[ms[i]].filter(pred)[0]; if(hit) return hit; }
+  return null;
+}
+function archReplaceVisit(v){
+  Object.keys(ARCH.months).forEach(function(m){
+    ARCH.months[m] = ARCH.months[m].map(function(x){ return x.id===v.id ? v : x; });
+  });
+}
+function promoVisits(promo){ return visitsForRange('custom', promo.start, promo.end).visits; }
+function renameStoreInArchiveRemote(fromName, toName){
+  return withTimeout(fetch('/api/visits', {
+    method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({action:'renameStore', from:fromName, to:toName})
+  }).then(function(res){
+    if(!res.ok) throw new Error('Gagal memperbarui arsip (status '+res.status+')');
+    return res.json();
+  }), 60000).then(function(d){
+    Object.keys(ARCH.months).forEach(function(m){
+      ARCH.months[m] = ARCH.months[m].map(function(x){ return x.storeName===fromName ? Object.assign({}, x, {storeName:toName}) : x; });
+    });
+    if(ARCH.index && ARCH.index.stats[fromName]){
+      var a = ARCH.index.stats[fromName], b = ARCH.index.stats[toName] || {count:0, order:0, payment:0};
+      ARCH.index.stats[toName] = {count:b.count+a.count, order:b.order+a.order, payment:b.payment+a.payment};
+      delete ARCH.index.stats[fromName];
+    }
+    return d;
+  });
+}
 function clearAllVisits(){
   return withTimeout(fetch('/api/visits', {method:'DELETE'}).then(function(res){
     if(!res.ok) throw new Error('Gagal menghapus data kunjungan (status '+res.status+')');
@@ -179,6 +281,8 @@ function mergeStoreNames(keepKey, dropKey){
     return Promise.all(toMove.map(function(v){
       return upsertVisit(Object.assign({}, v, {storeName:keepName}));
     })).then(function(){
+      return renameStoreInArchiveRemote(dropName, keepName);
+    }).then(function(){
       var updatedStores = Object.assign({}, freshStores);
       delete updatedStores[dropKey];
       return saveStores(updatedStores).then(function(){
@@ -294,6 +398,10 @@ function visitStatsForStoreName(name){
   var list = S.visits.filter(function(v){ return v.storeName===name; });
   var order = list.reduce(function(s,v){ return s+orderTotalOf(v); },0);
   var pay = list.reduce(function(s,v){ return s+(v.payment||0); },0);
+  // Tambah ringkasan dari arsip (bulan-bulan lama yang tidak ada di S.visits).
+  archFetchIndex();
+  var a = ARCH.index && ARCH.index.stats[name];
+  if(a){ return {count:list.length+a.count, order:order+a.order, payment:pay+a.payment}; }
   return {count:list.length, order:order, payment:pay};
 }
 function loadUsers(){
@@ -1003,7 +1111,8 @@ function screenSales(){
   var mv = myVisits();
   var active = mv.filter(function(v){ return v.status==='active'; })[0];
   var todays = mv.filter(function(v){ return isToday(v.checkinTime); }).sort(function(a,b){ return new Date(b.checkinTime)-new Date(a.checkinTime); });
-  var riwayat = mv.filter(function(v){ return v.status==='done' && isInRange(v.checkinTime, S.riwayatFilter, S.riwayatStart, S.riwayatEnd); }).sort(function(a,b){ return new Date(b.checkinTime)-new Date(a.checkinTime); });
+  var riwR = visitsForRange(S.riwayatFilter, S.riwayatStart, S.riwayatEnd);
+  var riwayat = riwR.visits.filter(function(v){ return v.salesName===S.session.name && v.status==='done' && isInRange(v.checkinTime, S.riwayatFilter, S.riwayatStart, S.riwayatEnd); }).sort(function(a,b){ return new Date(b.checkinTime)-new Date(a.checkinTime); });
   var todayOrder = todays.reduce(function(s,v){ return s+orderTotalOf(v); },0);
   var todayPay = todays.reduce(function(s,v){ return s+(v.payment||0); },0);
 
@@ -1087,6 +1196,7 @@ function screenSales(){
   } else if(S.salesTab==='riwayat'){
     html += '<div class="p20" style="padding-top:20px;padding-bottom:40px;">';
     html += filterChipsHTML('riwayat', S.riwayatFilter, S.riwayatStart, S.riwayatEnd);
+    html += archNoticeHTML(riwR);
     html += '<button class="btn btn-dark btn-sm" style="margin:8px 0 16px;" data-action="exportRiwayat" '+(riwayat.length===0?'disabled':'')+'>⬇ Export CSV ('+riwayat.length+' kunjungan)</button>';
     html += dailySummaryHTML(riwayat);
     if(riwayat.length===0){ html += '<p class="small muted">Tidak ada kunjungan pada periode ini.</p>'; }
@@ -1333,7 +1443,7 @@ function manualEntryModal(){
 function promoManagementHTML(){
   var html = '';
   PROMOS.slice().reverse().forEach(function(promo){
-    var rows = promoRowsOf(promo, S.visits);
+    var rows = promoRowsOf(promo, promoVisits(promo));
     var sum = promoSummary(rows);
     var isActive = activePromos().indexOf(promo)>=0;
     html += '<div class="card" style="margin-bottom:16px;">' +
@@ -1372,7 +1482,8 @@ function promoManagementHTML(){
 
 function screenDashboard(){
   var role = S.session.role;
-  var scoped = S.visits.filter(function(v){ return isInRange(v.checkinTime, S.dashFilter, S.dashStart, S.dashEnd); });
+  var dashR = visitsForRange(S.dashFilter, S.dashStart, S.dashEnd);
+  var scoped = dashR.visits.filter(function(v){ return isInRange(v.checkinTime, S.dashFilter, S.dashStart, S.dashEnd); });
   var bySales = {};
   scoped.forEach(function(v){ (bySales[v.salesName] = bySales[v.salesName]||[]).push(v); });
   var totalVisits = scoped.length;
@@ -1400,7 +1511,7 @@ function screenDashboard(){
 
   if(S.dashTab==='visits'){
     html += '<div class="row between" style="align-items:flex-start;flex-wrap:wrap;gap:8px;">' +
-      '<div style="flex:1;min-width:220px;">' + filterChipsHTML('dash', S.dashFilter, S.dashStart, S.dashEnd) + '</div>' +
+      '<div style="flex:1;min-width:220px;">' + filterChipsHTML('dash', S.dashFilter, S.dashStart, S.dashEnd) + archNoticeHTML(dashR) + '</div>' +
       '<div style="font-weight:800;font-size:22px;color:var(--accent-dark);letter-spacing:.01em;flex-shrink:0;">Malang</div>' +
     '</div>';
     html += '<div class="row gap8" style="margin:8px 0 16px;flex-wrap:wrap;">' +
@@ -1864,7 +1975,7 @@ var Actions = {
   exportPromo: function(el){
     var promo = PROMOS.filter(function(p){ return p.id===el.getAttribute('data-promo'); })[0];
     if(!promo) return;
-    var rows = promoRowsOf(promo, S.visits).map(function(r){ return [r.date, r.sales, r.store, r.product, r.qty, r.price, r.total]; });
+    var rows = promoRowsOf(promo, promoVisits(promo)).map(function(r){ return [r.date, r.sales, r.store, r.product, r.qty, r.price, r.total]; });
     downloadRowsAsCSV(['Tanggal','Sales','Toko','Produk (tertulis)','Qty','Harga','Nilai (Rp)'], rows, 'rekap-promo-'+promo.id+'-'+new Date().toISOString().slice(0,10)+'.csv');
   },
   selectPaymentPhoto: function(file){
@@ -2037,7 +2148,8 @@ var Actions = {
   openEditVisit: function(el){
     var checkin = el.getAttribute('data-checkin');
     var sales = el.getAttribute('data-sales');
-    var visit = S.visits.filter(function(v){ return v.checkinTime===checkin && v.salesName===sales; })[0];
+    var visit = S.visits.filter(function(v){ return v.checkinTime===checkin && v.salesName===sales; })[0]
+      || archFindVisit(function(v){ return v.checkinTime===checkin && v.salesName===sales; });
     if(!visit) return;
     var items = (visit.orders && visit.orders.length) ? visit.orders.map(function(o){ return {id:o.id||uid(), product:o.product, qty:o.qty, price:o.price}; }) : [{id:uid(), product:'', qty:1, price:0}];
     setState({editingVisit: visit, editOrderItems: items});
@@ -2056,7 +2168,7 @@ var Actions = {
     if(!target || !target.id) return;
     setState({busy:true});
     var updatedVisit = Object.assign({}, target, {orders:orders, payment:payment, notes:notes});
-    upsertVisit(updatedVisit).then(function(){ return refreshVisitsSilent(); }).then(function(){
+    upsertVisit(updatedVisit).then(function(){ archReplaceVisit(updatedVisit); return refreshVisitsSilent(); }).then(function(){
       setState({busy:false, editingVisit:null, editOrderItems:[]});
       showToast('✓ Kunjungan berhasil diperbarui.', false);
     }).catch(function(e){ setState({busy:false}); alertSaveError(e); });
@@ -2119,8 +2231,9 @@ var Actions = {
     setState(patch);
   },
   exportRiwayat: function(){
-    var mv = myVisits();
-    var riwayat = mv.filter(function(v){ return v.status==='done' && isInRange(v.checkinTime, S.riwayatFilter, S.riwayatStart, S.riwayatEnd); });
+    var riwR = visitsForRange(S.riwayatFilter, S.riwayatStart, S.riwayatEnd);
+    if(riwR.pending.length){ showToast('Arsip kunjungan lama masih dimuat, coba export lagi sebentar.', true); return; }
+    var riwayat = riwR.visits.filter(function(v){ return v.salesName===S.session.name && v.status==='done' && isInRange(v.checkinTime, S.riwayatFilter, S.riwayatStart, S.riwayatEnd); });
     exportCSV(riwayat, 'riwayat-'+S.session.name.replace(/\s+/g,'-').toLowerCase());
   },
   exportFuelDash: function(){
@@ -2131,11 +2244,14 @@ var Actions = {
     exportFuelCSV(myFuelClaims(), 'klaim-bbm-'+S.session.name.replace(/\s+/g,'-').toLowerCase());
   },
   exportDash: function(){
-    var scoped = S.visits.filter(function(v){ return isInRange(v.checkinTime, S.dashFilter, S.dashStart, S.dashEnd); });
+    var dashR = visitsForRange(S.dashFilter, S.dashStart, S.dashEnd);
+    if(dashR.pending.length){ showToast('Arsip kunjungan lama masih dimuat, coba export lagi sebentar.', true); return; }
+    var scoped = dashR.visits.filter(function(v){ return isInRange(v.checkinTime, S.dashFilter, S.dashStart, S.dashEnd); });
     exportCSV(scoped, 'laporan-kunjungan');
   },
 
   toggleSales: function(el){ var name=el.getAttribute('data-name'); setState({expandedSales: S.expandedSales===name?null:name}); },
+  retryArchive: function(){ ARCH.indexFailed=false; ARCH.failed={}; render(); },
   refreshVisits: function(){ refreshVisitsSilent().then(function(){ render(); }); },
 
   setStoreSalesFilter: function(el){ setState({storeSalesFilter: el.value||''}); },
@@ -2307,6 +2423,7 @@ var Actions = {
     clearAllVisits().then(function(){
       setState({confirmReset: null});
       S.visits = [];
+      archReset();
       writeVisitsCache(null);
       showToast('✓ Data riwayat kunjungan berhasil dihapus.', false);
       render();
