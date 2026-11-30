@@ -10,6 +10,22 @@ const MIGRATION_FLAG_KEY = 'sft-visits-migrated-v1';
 const CHANGES_KEY = 'sft-visits-changes-v1';
 const CHANGES_KEEP_MS = 2 * 24 * 60 * 60 * 1000;
 
+// Ambil seluruh hash bertahap (HSCAN per potongan) alih-alih HGETALL sekali jalan: Upstash menolak
+// satu respons > 10 MB ("ERR max request size exceeded") -- data kunjungan Malang melewati batas itu
+// pada 2026-11-30 dan /api/visits langsung error 500 untuk semua sales.
+async function hgetallChunked(r, key) {
+  var out = {};
+  var cursor = '0';
+  var guard = 0;
+  do {
+    var res = await r.hscan(key, cursor, { count: 300 });
+    cursor = String(res[0]);
+    var arr = res[1] || [];
+    for (var i = 0; i + 1 < arr.length; i += 2) out[arr[i]] = arr[i + 1];
+  } while (cursor !== '0' && ++guard < 100000);
+  return out;
+}
+
 function parseVal(v) {
   if (v == null) return null;
   if (typeof v === 'string') {
@@ -97,10 +113,10 @@ export default async function handler(req, res) {
         res.status(200).json({ visits: changed, delta: true, serverTime: serverTime });
         return;
       }
-      let all = await redis.hgetall(HASH_KEY);
+      let all = await hgetallChunked(redis, HASH_KEY);
       if (!all || Object.keys(all).length === 0) {
         await migrateFromLegacyIfNeeded();
-        all = await redis.hgetall(HASH_KEY);
+        all = await hgetallChunked(redis, HASH_KEY);
       }
       const visits = all ? Object.values(all).map(parseVal).filter(Boolean) : [];
       res.status(200).json({ visits: visits, serverTime: serverTime });
