@@ -91,7 +91,7 @@ export default async function handler(req, res) {
         return;
       }
       if (q.archive) {
-        if (!/^d{4}-d{2}$/.test(String(q.archive))) { res.status(400).json({ error: 'format bulan YYYY-MM' }); return; }
+        if (!/^[0-9]{4}-[0-9]{2}$/.test(String(q.archive))) { res.status(400).json({ error: 'format bulan YYYY-MM' }); return; }
         const visits = await getArchiveMonth(redis, String(q.archive));
         res.status(200).json({ month: String(q.archive), visits: visits, serverTime: serverTime });
         return;
